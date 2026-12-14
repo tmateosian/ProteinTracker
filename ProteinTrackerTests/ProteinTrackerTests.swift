@@ -5,12 +5,196 @@
 //  Created by Tim Mateosian on 12/8/26.
 //
 
+import Foundation
 import Testing
+@testable import ProteinTracker
 
+@MainActor
 struct ProteinTrackerTests {
 
-    @Test func example() async throws {
-        // Write your test here and use APIs like `#expect(...)` to check expected conditions.
+    private var testCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/New_York")!
+        return calendar
     }
 
+    private func makeDate(year: Int, month: Int, day: Int, hour: Int = 12, minute: Int = 0) -> Date {
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        return testCalendar.date(from: components)!
+    }
+
+    @Test func emptyStoreEvaluatesEveryDayToZeroWithNoFakeData() {
+        let store: [String: [ProteinEntry]] = [:]
+        let today = makeDate(year: 2026, month: 12, day: 13)
+
+        #expect(ProteinLogCodec.totalGrams(for: today, in: store, calendar: testCalendar) == 0)
+        #expect(ProteinLogCodec.entries(for: today, in: store, calendar: testCalendar).isEmpty)
+
+        let chartDays = ProteinLogCodec.chartDays(
+            endingOn: today,
+            selectedDate: today,
+            minimumDaySpan: 7,
+            in: store,
+            calendar: testCalendar
+        )
+        #expect(chartDays.count == 7)
+        #expect(chartDays.allSatisfy { $0.totalGrams == 0 && $0.entryCount == 0 })
+    }
+
+    @Test func newDayResetsConsumedToZeroWhilePreservingPastDayRecords() {
+        let dec12Morning = makeDate(year: 2026, month: 12, day: 12, hour: 8, minute: 30)
+        let dec12Night = makeDate(year: 2026, month: 12, day: 12, hour: 21, minute: 15)
+        let dec13Morning = makeDate(year: 2026, month: 12, day: 13, hour: 7, minute: 0)
+
+        var store: [String: [ProteinEntry]] = [:]
+        store = ProteinLogCodec.adding(
+            ProteinEntry(name: "Shake", grams: 25, timestamp: dec12Morning),
+            on: dec12Morning,
+            to: store,
+            calendar: testCalendar
+        )
+        store = ProteinLogCodec.adding(
+            ProteinEntry(name: "Chicken", grams: 35, timestamp: dec12Night),
+            on: dec12Night,
+            to: store,
+            calendar: testCalendar
+        )
+
+        #expect(ProteinLogCodec.totalGrams(for: dec12Morning, in: store, calendar: testCalendar) == 60)
+        #expect(ProteinLogCodec.totalGrams(for: dec13Morning, in: store, calendar: testCalendar) == 0)
+        #expect(ProteinLogCodec.entries(for: dec13Morning, in: store, calendar: testCalendar).isEmpty)
+    }
+
+    @Test func clampToTodayPreventsFutureDateSelection() {
+        let today = makeDate(year: 2026, month: 12, day: 13, hour: 20)
+        let tomorrow = makeDate(year: 2026, month: 12, day: 14, hour: 9)
+        let pastDay = makeDate(year: 2026, month: 12, day: 10, hour: 15)
+
+        let clampedFuture = ProteinDayKey.clampToToday(tomorrow, today: today, calendar: testCalendar)
+        let clampedPast = ProteinDayKey.clampToToday(pastDay, today: today, calendar: testCalendar)
+
+        #expect(testCalendar.isDate(clampedFuture, inSameDayAs: today))
+        #expect(testCalendar.isDate(clampedPast, inSameDayAs: pastDay))
+        #expect(clampedFuture == testCalendar.startOfDay(for: today))
+        #expect(clampedPast == testCalendar.startOfDay(for: pastDay))
+    }
+
+    @Test func addEditDeleteAndResetOnPastDayOnlyAffectsThatDay() {
+        let dec10 = makeDate(year: 2026, month: 12, day: 10)
+        let dec13 = makeDate(year: 2026, month: 12, day: 13)
+
+        let todayEntry = ProteinEntry(name: "Greek Yogurt", grams: 20, timestamp: dec13)
+        let pastEntry = ProteinEntry(name: "Eggs", grams: 12, timestamp: dec10)
+
+        var store: [String: [ProteinEntry]] = [:]
+        store = ProteinLogCodec.adding(todayEntry, on: dec13, to: store, calendar: testCalendar)
+        store = ProteinLogCodec.adding(pastEntry, on: dec10, to: store, calendar: testCalendar)
+
+        var editedPast = pastEntry
+        editedPast.name = "Eggs & Toast"
+        editedPast.grams = 18
+        store = ProteinLogCodec.updating(editedPast, on: dec10, in: store, calendar: testCalendar)
+
+        #expect(ProteinLogCodec.totalGrams(for: dec10, in: store, calendar: testCalendar) == 18)
+        #expect(ProteinLogCodec.entries(for: dec10, in: store, calendar: testCalendar).first?.name == "Eggs & Toast")
+        #expect(ProteinLogCodec.totalGrams(for: dec13, in: store, calendar: testCalendar) == 20)
+
+        store = ProteinLogCodec.deleting(entryID: pastEntry.id, on: dec10, from: store, calendar: testCalendar)
+        #expect(ProteinLogCodec.totalGrams(for: dec10, in: store, calendar: testCalendar) == 0)
+        #expect(ProteinLogCodec.totalGrams(for: dec13, in: store, calendar: testCalendar) == 20)
+
+        store = ProteinLogCodec.adding(pastEntry, on: dec10, to: store, calendar: testCalendar)
+        store = ProteinLogCodec.clearingDay(dec10, in: store, calendar: testCalendar)
+        #expect(ProteinLogCodec.totalGrams(for: dec10, in: store, calendar: testCalendar) == 0)
+        #expect(ProteinLogCodec.totalGrams(for: dec13, in: store, calendar: testCalendar) == 20)
+    }
+
+    @Test func legacyMigrationGroupsEntriesByCalendarDay() throws {
+        let dec11 = makeDate(year: 2026, month: 12, day: 11, hour: 13)
+        let dec12 = makeDate(year: 2026, month: 12, day: 12, hour: 18)
+        let legacy = [
+            ProteinEntry(name: "Salmon", grams: 40, timestamp: dec12),
+            ProteinEntry(name: "Shake", grams: 25, timestamp: dec11)
+        ]
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(legacy)
+        let json = String(decoding: data, as: UTF8.self)
+
+        let migrated = ProteinLogCodec.migrateLegacyEntries(from: json, calendar: testCalendar)
+        #expect(ProteinLogCodec.totalGrams(for: dec11, in: migrated, calendar: testCalendar) == 25)
+        #expect(ProteinLogCodec.totalGrams(for: dec12, in: migrated, calendar: testCalendar) == 40)
+        #expect(ProteinLogCodec.migrateLegacyEntries(from: "[]", calendar: testCalendar).isEmpty)
+    }
+
+    @Test func chartWindowDefaultsToSevenDaysEndingOnTodayAndSynchronizesSelection() {
+        let dec13 = makeDate(year: 2026, month: 12, day: 13)
+        let dec07 = makeDate(year: 2026, month: 12, day: 7)
+        let dec03 = makeDate(year: 2026, month: 12, day: 3)
+
+        var store: [String: [ProteinEntry]] = [:]
+        store = ProteinLogCodec.adding(ProteinEntry(name: "Steak", grams: 50, timestamp: dec03), on: dec03, to: store, calendar: testCalendar)
+        store = ProteinLogCodec.adding(ProteinEntry(name: "Shake", grams: 30, timestamp: dec13), on: dec13, to: store, calendar: testCalendar)
+
+        let chartDays = ProteinLogCodec.chartDays(
+            endingOn: dec13,
+            selectedDate: dec13,
+            minimumDaySpan: 30,
+            in: store,
+            calendar: testCalendar
+        )
+
+        #expect(chartDays.last?.dayKey == "2026-12-13")
+        #expect(chartDays.last?.totalGrams == 30)
+
+        let defaultLeading = ProteinLogCodec.defaultScrollPositionKey(
+            endingOn: dec13,
+            in: chartDays,
+            calendar: testCalendar
+        )
+        #expect(defaultLeading == ProteinDayKey.key(for: dec07, calendar: testCalendar))
+
+        // Dec 10 is already inside Dec 7...Dec 13, so scroll window stays put.
+        let dec10 = makeDate(year: 2026, month: 12, day: 10)
+        let unchanged = ProteinLogCodec.adjustedScrollPositionKey(
+            currentLeadingKey: defaultLeading,
+            toReveal: dec10,
+            in: chartDays,
+            calendar: testCalendar
+        )
+        #expect(unchanged == defaultLeading)
+
+        // Dec 3 is earlier than Dec 7, so leading edge shifts left to reveal Dec 3.
+        let revealedEarlier = ProteinLogCodec.adjustedScrollPositionKey(
+            currentLeadingKey: defaultLeading,
+            toReveal: dec03,
+            in: chartDays,
+            calendar: testCalendar
+        )
+        #expect(revealedEarlier == "2026-12-03")
+
+        // Jumping back to Today shifts window back so Today is at trailing edge (leading = Dec 7).
+        let revealedToday = ProteinLogCodec.adjustedScrollPositionKey(
+            currentLeadingKey: revealedEarlier,
+            toReveal: dec13,
+            in: chartDays,
+            calendar: testCalendar
+        )
+        #expect(revealedToday == "2026-12-07")
+    }
+
+    @Test func inputParserAcceptsValidPositiveGramsAndRejectsInvalid() {
+        #expect(ProteinInputParser.parseGrams(from: "25") == 25)
+        #expect(ProteinInputParser.parseGrams(from: " 30g ") == 30)
+        #expect(ProteinInputParser.parseGrams(from: "12.6") == 13)
+        #expect(ProteinInputParser.parseGrams(from: "0") == nil)
+        #expect(ProteinInputParser.parseGrams(from: "-10") == nil)
+        #expect(ProteinInputParser.parseGrams(from: "abc") == nil)
+    }
 }

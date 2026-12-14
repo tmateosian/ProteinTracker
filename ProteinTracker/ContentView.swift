@@ -5,21 +5,8 @@
 //  Created by Tim Mateosian on 12/8/26.
 //
 
+import Charts
 import SwiftUI
-
-struct ProteinEntry: Identifiable, Codable, Equatable {
-    let id: UUID
-    let name: String
-    let grams: Int
-    let timestamp: Date
-
-    init(id: UUID = UUID(), name: String, grams: Int, timestamp: Date = Date()) {
-        self.id = id
-        self.name = name
-        self.grams = grams
-        self.timestamp = timestamp
-    }
-}
 
 private struct QuickProteinPreset: Identifiable {
     let id = UUID()
@@ -34,11 +21,21 @@ struct ContentView: View {
         case grams
     }
 
+    private let calendar = Calendar.current
+
+    @Environment(\.scenePhase) private var scenePhase
+
     @AppStorage("dailyProteinGoal") private var dailyGoal: Int = 150
-    @AppStorage("todayProteinEntriesJSON") private var entriesJSON: String = "[]"
+    @AppStorage("proteinEntriesByDayJSON") private var entriesByDayJSON: String = ""
+    @AppStorage("todayProteinEntriesJSON") private var legacyEntriesJSON: String = "[]"
+
+    @State private var todayStart: Date
+    @State private var selectedDate: Date
+    @State private var chartScrollPositionKey: String
 
     @State private var foodInput: String = ""
     @State private var gramsInput: String = ""
+    @State private var editingEntry: ProteinEntry?
     @State private var isEditingGoal: Bool = false
     @State private var showingResetAlert: Bool = false
     @FocusState private var focusedField: FocusedField?
@@ -49,28 +46,82 @@ struct ContentView: View {
         QuickProteinPreset(title: "Egg", grams: 6, symbol: "oval.fill")
     ]
 
+    init() {
+        let initialToday = ProteinDayKey.normalize(Date(), calendar: Calendar.current)
+        let initialLeadingDay = Calendar.current.date(byAdding: .day, value: -6, to: initialToday) ?? initialToday
+        _todayStart = State(initialValue: initialToday)
+        _selectedDate = State(initialValue: initialToday)
+        _chartScrollPositionKey = State(initialValue: ProteinDayKey.key(for: initialLeadingDay, calendar: Calendar.current))
+    }
+
+    private var entriesByDay: [String: [ProteinEntry]] {
+        if entriesByDayJSON.isEmpty {
+            return ProteinLogCodec.migrateLegacyEntries(from: legacyEntriesJSON, calendar: calendar)
+        }
+        return ProteinLogCodec.decodeByDay(from: entriesByDayJSON)
+    }
+
+    private var isSelectedDateToday: Bool {
+        calendar.isDate(selectedDate, inSameDayAs: todayStart)
+    }
+
+    private var parsedGrams: Int? {
+        ProteinInputParser.parseGrams(from: gramsInput)
+    }
+
     var body: some View {
-        let currentEntries = Self.decodeEntries(from: entriesJSON)
+        let currentByDay = entriesByDay
+        let currentEntries = ProteinLogCodec.entries(for: selectedDate, in: currentByDay, calendar: calendar)
         let consumed = currentEntries.reduce(0) { $0 + $1.grams }
+        let chartDays = ProteinLogCodec.chartDays(
+            endingOn: todayStart,
+            selectedDate: selectedDate,
+            in: currentByDay,
+            calendar: calendar
+        )
+        let selectedDayKey = ProteinDayKey.key(for: selectedDate, calendar: calendar)
 
         ScrollView {
             VStack(spacing: 20) {
                 headerBar
+                dateSwitcherBar(chartDays: chartDays)
                 burnDownHeroCard(consumed: consumed)
                 entryControlsCard
                 dailyLogCard(entries: currentEntries)
+                weeklyChartCard(
+                    chartDays: chartDays,
+                    selectedDayKey: selectedDayKey,
+                    selectedConsumed: consumed
+                )
             }
             .frame(maxWidth: 620)
             .frame(maxWidth: .infinity)
             .padding()
         }
-        .alert("Reset Today's Log?", isPresented: $showingResetAlert) {
+        .onAppear {
+            migrateLegacyStorageIfNeeded()
+            refreshCurrentDayIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                refreshCurrentDayIfNeeded()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            refreshCurrentDayIfNeeded()
+        }
+        .sheet(item: $editingEntry) { entry in
+            EditProteinEntrySheet(entry: entry) { updatedEntry in
+                updateEntry(updatedEntry)
+            }
+        }
+        .alert(resetAlertTitle, isPresented: $showingResetAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Reset Day", role: .destructive) {
-                resetDay()
+                resetSelectedDay()
             }
         } message: {
-            Text("This will clear all \(currentEntries.count) logged \(currentEntries.count == 1 ? "entry" : "entries") (\(consumed)g) and restore your remaining target to \(dailyGoal)g.")
+            Text("This will clear all \(currentEntries.count) logged \(currentEntries.count == 1 ? "entry" : "entries") (\(consumed)g) for \(shortDateLabel(for: selectedDate)) and restore the remaining target to \(dailyGoal)g.")
         }
     }
 
@@ -81,7 +132,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Protein Tracker")
                     .font(.title2.bold())
-                Text(Date.now.formatted(date: .abbreviated, time: .omitted))
+                Text(todayStart.formatted(date: .abbreviated, time: .omitted))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -111,6 +162,66 @@ struct ContentView: View {
                     .presentationCompactAdaptation(.popover)
             }
         }
+    }
+
+    // MARK: - Date Switcher
+
+    private func dateSwitcherBar(chartDays: [DailyProteinSummary]) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                stepSelectedDate(by: -1, chartDays: chartDays)
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 34, height: 34)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Previous day")
+
+            VStack(spacing: 1) {
+                Text(dateSwitcherTitle(for: selectedDate))
+                    .font(.headline)
+                    .contentTransition(.interpolate)
+                if let subtitle = dateSwitcherSubtitle(for: selectedDate) {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            if !isSelectedDateToday {
+                Button {
+                    jumpToToday(chartDays: chartDays)
+                } label: {
+                    Text("Today")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Jump to today")
+            }
+
+            Button {
+                stepSelectedDate(by: 1, chartDays: chartDays)
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(width: 34, height: 34)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+                    .foregroundStyle(isSelectedDateToday ? .tertiary : .primary)
+            }
+            .buttonStyle(.plain)
+            .disabled(isSelectedDateToday)
+            .accessibilityLabel("Next day")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(cardBackground)
     }
 
     private var goalEditorPopover: some View {
@@ -157,18 +268,6 @@ struct ContentView: View {
         }
         .padding(16)
         .frame(width: 260)
-    }
-
-    private var parsedGrams: Int? {
-        let cleaned = gramsInput
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "g", with: "", options: .caseInsensitive)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let rawValue = Double(cleaned), rawValue > 0, rawValue <= 5000 else {
-            return nil
-        }
-        let rounded = Int(rawValue.rounded())
-        return rounded > 0 ? rounded : nil
     }
 
     // MARK: - Burn-Down Hero Display
@@ -282,9 +381,22 @@ struct ContentView: View {
 
     private var entryControlsCard: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Quick Add")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Text("Quick Add")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                if !isSelectedDateToday {
+                    Text("Logging to \(shortDateLabel(for: selectedDate))")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
+            }
 
             HStack(spacing: 10) {
                 ForEach(quickPresets) { preset in
@@ -404,7 +516,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack(spacing: 8) {
-                    Text("Today's Log")
+                    Text(dailyLogTitle)
                         .font(.headline)
 
                     if !entries.isEmpty {
@@ -432,10 +544,10 @@ struct ContentView: View {
                     Image(systemName: "tray")
                         .font(.title2)
                         .foregroundStyle(.tertiary)
-                    Text("No entries logged today")
+                    Text(isSelectedDateToday ? "No entries logged today" : "No entries logged for \(shortDateLabel(for: selectedDate))")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Text("Tap a quick button or enter a food above to start burning down your goal.")
+                    Text("Tap a quick button or enter a food above to log protein for this day.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -461,22 +573,42 @@ struct ContentView: View {
     }
 
     private func entryRow(_ entry: ProteinEntry) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.name)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(2)
+        HStack(spacing: 10) {
+            Button {
+                editingEntry = entry
+            } label: {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.name)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
 
-                Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                        Text(entry.timestamp.formatted(date: .omitted, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Text("+\(entry.grams)g")
+                        .font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            Spacer()
-
-            Text("+\(entry.grams)g")
-                .font(.subheadline.bold().monospacedDigit())
-                .foregroundStyle(.primary)
+            Button {
+                editingEntry = entry
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(6)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Edit \(entry.name)")
 
             Button(role: .destructive) {
                 deleteEntry(entry)
@@ -489,6 +621,140 @@ struct ContentView: View {
             .accessibilityLabel("Delete \(entry.name)")
         }
         .padding(.vertical, 6)
+    }
+
+    // MARK: - 7-Day Scrollable Bar Chart
+
+    private func weeklyChartCard(
+        chartDays: [DailyProteinSummary],
+        selectedDayKey: String,
+        selectedConsumed: Int
+    ) -> some View {
+        let maxGrams = chartDays.map(\.totalGrams).max() ?? 0
+        let yUpperBound = max(60, Int((Double(max(dailyGoal, maxGrams)) * 1.18).rounded(.up)))
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Daily History")
+                        .font(.headline)
+                    Text("Swipe horizontally for earlier days · Tap a bar to select")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Text("\(shortDateLabel(for: selectedDate)): \(selectedConsumed)g")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+            }
+
+            Chart {
+                RuleMark(x: .value("Selected", selectedDayKey))
+                    .foregroundStyle(Color.accentColor.opacity(0.12))
+                    .lineStyle(StrokeStyle(lineWidth: 32))
+
+                RuleMark(y: .value("Daily Goal", dailyGoal))
+                    .foregroundStyle(Color.secondary.opacity(0.55))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                    .annotation(position: .top, alignment: .trailing) {
+                        Text("Goal \(dailyGoal)g")
+                            .font(.caption2.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
+
+                ForEach(chartDays) { day in
+                    let isSelected = day.dayKey == selectedDayKey
+                    let reachedGoal = day.totalGrams >= dailyGoal && day.totalGrams > 0
+
+                    BarMark(
+                        x: .value("Day", day.dayKey),
+                        y: .value("Protein", day.totalGrams)
+                    )
+                    .foregroundStyle(barColor(isSelected: isSelected, reachedGoal: reachedGoal))
+                    .cornerRadius(6)
+                    .annotation(position: .top, spacing: 4) {
+                        Text("\(day.totalGrams)")
+                            .font(.caption2.monospacedDigit().weight(isSelected ? .bold : .regular))
+                            .foregroundStyle(isSelected ? .primary : .secondary)
+                    }
+                }
+            }
+            .chartScrollableAxes(.horizontal)
+            .chartXVisibleDomain(length: 7)
+            .chartScrollPosition(x: $chartScrollPositionKey)
+            .chartYScale(domain: 0...yUpperBound)
+            .chartXAxis {
+                AxisMarks(values: chartDays.map(\.dayKey)) { value in
+                    if let key = value.as(String.self),
+                       let date = ProteinDayKey.date(from: key, calendar: calendar) {
+                        let isSelected = calendar.isDate(date, inSameDayAs: selectedDate)
+                        let isToday = calendar.isDate(date, inSameDayAs: todayStart)
+                        AxisValueLabel(centered: true, collisionResolution: .disabled) {
+                            VStack(spacing: 1) {
+                                Text(weekdayAbbreviation(for: date))
+                                    .font(.caption2.weight(isSelected ? .bold : .medium))
+                                Text(dayNumberLabel(for: date))
+                                    .font(.caption2.monospacedDigit().weight(isSelected ? .bold : .regular))
+                            }
+                            .foregroundStyle(
+                                isSelected
+                                    ? Color.accentColor
+                                    : (isToday ? Color.primary : Color.secondary)
+                            )
+                            .padding(.top, 2)
+                        }
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(Color.primary.opacity(0.08))
+                    AxisValueLabel {
+                        if let grams = value.as(Int.self) {
+                            Text("\(grams)g")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .chartOverlay { proxy in
+                GeometryReader { geometry in
+                    Rectangle()
+                        .fill(.clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { location in
+                            guard let plotFrame = proxy.plotFrame else { return }
+                            let plotOriginX = geometry[plotFrame].origin.x
+                            let relativeX = location.x - plotOriginX
+                            if let tappedKey = proxy.value(atX: relativeX, as: String.self),
+                               let tappedDate = ProteinDayKey.date(from: tappedKey, calendar: calendar) {
+                                selectDate(tappedDate, chartDays: chartDays, adjustScrollWindow: false)
+                            }
+                        }
+                }
+            }
+            .frame(height: 220)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
+    }
+
+    private func barColor(isSelected: Bool, reachedGoal: Bool) -> Color {
+        if isSelected {
+            return reachedGoal ? .green : .accentColor
+        }
+        return reachedGoal ? .green.opacity(0.55) : .accentColor.opacity(0.45)
     }
 
     // MARK: - Styling Helpers
@@ -511,7 +777,126 @@ struct ContentView: View {
             )
     }
 
+    // MARK: - Formatting Helpers
+
+    private var dailyLogTitle: String {
+        if isSelectedDateToday {
+            return "Today's Log"
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: todayStart),
+           calendar.isDate(selectedDate, inSameDayAs: yesterday) {
+            return "Yesterday's Log"
+        }
+        return "\(shortDateLabel(for: selectedDate)) Log"
+    }
+
+    private var resetAlertTitle: String {
+        isSelectedDateToday ? "Reset Today's Log?" : "Reset \(shortDateLabel(for: selectedDate))'s Log?"
+    }
+
+    private func dateSwitcherTitle(for date: Date) -> String {
+        if calendar.isDate(date, inSameDayAs: todayStart) {
+            return "Today"
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: todayStart),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        return date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+    }
+
+    private func dateSwitcherSubtitle(for date: Date) -> String? {
+        if calendar.isDate(date, inSameDayAs: todayStart) {
+            return date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: todayStart),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+        }
+        let selectedYear = calendar.component(.year, from: date)
+        let currentYear = calendar.component(.year, from: todayStart)
+        return selectedYear == currentYear ? nil : String(selectedYear)
+    }
+
+    private func shortDateLabel(for date: Date) -> String {
+        date.formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    private func weekdayAbbreviation(for date: Date) -> String {
+        date.formatted(.dateTime.weekday(.abbreviated))
+    }
+
+    private func dayNumberLabel(for date: Date) -> String {
+        let day = calendar.component(.day, from: date)
+        return "\(day)"
+    }
+
+    // MARK: - Date Navigation & Day Rollover
+
+    private func stepSelectedDate(by dayDelta: Int, chartDays: [DailyProteinSummary]) {
+        guard let candidate = calendar.date(byAdding: .day, value: dayDelta, to: selectedDate) else {
+            return
+        }
+        selectDate(candidate, chartDays: chartDays, adjustScrollWindow: true)
+    }
+
+    private func jumpToToday(chartDays: [DailyProteinSummary]) {
+        selectDate(todayStart, chartDays: chartDays, adjustScrollWindow: true)
+    }
+
+    private func selectDate(_ date: Date, chartDays: [DailyProteinSummary], adjustScrollWindow: Bool) {
+        let clamped = ProteinDayKey.clampToToday(date, today: todayStart, calendar: calendar)
+        withAnimation(.snappy(duration: 0.25)) {
+            selectedDate = clamped
+            if adjustScrollWindow {
+                let updatedChartDays = ProteinLogCodec.chartDays(
+                    endingOn: todayStart,
+                    selectedDate: clamped,
+                    in: entriesByDay,
+                    calendar: calendar
+                )
+                chartScrollPositionKey = ProteinLogCodec.adjustedScrollPositionKey(
+                    currentLeadingKey: chartScrollPositionKey,
+                    toReveal: clamped,
+                    in: updatedChartDays,
+                    calendar: calendar
+                )
+            }
+        }
+    }
+
+    private func refreshCurrentDayIfNeeded() {
+        let newToday = ProteinDayKey.normalize(Date(), calendar: calendar)
+        guard newToday != todayStart else { return }
+
+        let wasViewingPreviousToday = calendar.isDate(selectedDate, inSameDayAs: todayStart)
+        todayStart = newToday
+        if wasViewingPreviousToday || selectedDate > newToday {
+            selectedDate = newToday
+            let updatedChartDays = ProteinLogCodec.chartDays(
+                endingOn: newToday,
+                selectedDate: newToday,
+                in: entriesByDay,
+                calendar: calendar
+            )
+            chartScrollPositionKey = ProteinLogCodec.defaultScrollPositionKey(
+                endingOn: newToday,
+                in: updatedChartDays,
+                calendar: calendar
+            )
+        }
+    }
+
     // MARK: - Actions & Persistence
+
+    private func migrateLegacyStorageIfNeeded() {
+        guard entriesByDayJSON.isEmpty else { return }
+        let migrated = ProteinLogCodec.migrateLegacyEntries(from: legacyEntriesJSON, calendar: calendar)
+        entriesByDayJSON = ProteinLogCodec.encodeByDay(migrated)
+        if !migrated.isEmpty {
+            legacyEntriesJSON = "[]"
+        }
+    }
 
     private func addCustomEntry() {
         guard let grams = parsedGrams else { return }
@@ -526,43 +911,101 @@ struct ContentView: View {
 
     private func logFood(name: String, grams: Int) {
         guard grams > 0 else { return }
-        var updated = Self.decodeEntries(from: entriesJSON)
-        updated.insert(ProteinEntry(name: name, grams: grams), at: 0)
-        saveEntries(updated)
+        let timestamp = ProteinDayKey.entryTimestamp(for: selectedDate, calendar: calendar)
+        let newEntry = ProteinEntry(name: name, grams: grams, timestamp: timestamp)
+        let updated = ProteinLogCodec.adding(newEntry, on: selectedDate, to: entriesByDay, calendar: calendar)
+        saveEntriesByDay(updated)
+    }
+
+    private func updateEntry(_ entry: ProteinEntry) {
+        let updated = ProteinLogCodec.updating(entry, on: selectedDate, in: entriesByDay, calendar: calendar)
+        saveEntriesByDay(updated)
     }
 
     private func deleteEntry(_ entry: ProteinEntry) {
-        let updated = Self.decodeEntries(from: entriesJSON).filter { $0.id != entry.id }
-        saveEntries(updated)
+        let updated = ProteinLogCodec.deleting(entryID: entry.id, on: selectedDate, from: entriesByDay, calendar: calendar)
+        saveEntriesByDay(updated)
     }
 
-    private func resetDay() {
-        saveEntries([])
+    private func resetSelectedDay() {
+        let updated = ProteinLogCodec.clearingDay(selectedDate, in: entriesByDay, calendar: calendar)
+        saveEntriesByDay(updated)
     }
 
-    private func saveEntries(_ updated: [ProteinEntry]) {
+    private func saveEntriesByDay(_ updated: [String: [ProteinEntry]]) {
         withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-            entriesJSON = Self.encodeEntries(updated)
+            entriesByDayJSON = ProteinLogCodec.encodeByDay(updated)
+            if !legacyEntriesJSON.isEmpty && legacyEntriesJSON != "[]" {
+                legacyEntriesJSON = "[]"
+            }
         }
     }
+}
 
-    private static func decodeEntries(from json: String) -> [ProteinEntry] {
-        guard let data = json.data(using: .utf8), !data.isEmpty else {
-            return []
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([ProteinEntry].self, from: data)) ?? []
+private struct EditProteinEntrySheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let entry: ProteinEntry
+    let onSave: (ProteinEntry) -> Void
+
+    @State private var nameInput: String
+    @State private var gramsInput: String
+
+    init(entry: ProteinEntry, onSave: @escaping (ProteinEntry) -> Void) {
+        self.entry = entry
+        self.onSave = onSave
+        _nameInput = State(initialValue: entry.name)
+        _gramsInput = State(initialValue: "\(entry.grams)")
     }
 
-    private static func encodeEntries(_ entries: [ProteinEntry]) -> String {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(entries),
-              let string = String(data: data, encoding: .utf8) else {
-            return "[]"
+    private var parsedGrams: Int? {
+        ProteinInputParser.parseGrams(from: gramsInput)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Entry Details") {
+                    TextField("Food description", text: $nameInput)
+                    HStack {
+                        TextField("Grams", text: $gramsInput)
+                            .monospacedDigit()
+                            #if os(iOS)
+                            .keyboardType(.numberPad)
+                            #endif
+                        Text("g")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Edit Entry")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard let grams = parsedGrams else { return }
+                        let trimmed = nameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        var updated = entry
+                        updated.name = trimmed.isEmpty ? "Protein Entry" : trimmed
+                        updated.grams = grams
+                        onSave(updated)
+                        dismiss()
+                    }
+                    .disabled(parsedGrams == nil)
+                }
+            }
         }
-        return string
+        .presentationDetents([.medium])
+        #if os(macOS)
+        .frame(minWidth: 340, minHeight: 210)
+        #endif
     }
 }
 
