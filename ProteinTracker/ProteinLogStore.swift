@@ -233,6 +233,7 @@ enum ProteinLogCodec {
         selectedDate: Date,
         minimumDaySpan: Int = 90,
         in entriesByDay: [String: [ProteinEntry]],
+        extraGramsByDay: [String: Int] = [:],
         calendar: Calendar = .current
     ) -> [DailyProteinSummary] {
         let normalizedToday = ProteinDayKey.normalize(today, calendar: calendar)
@@ -240,10 +241,15 @@ enum ProteinLogCodec {
 
         let span = max(7, minimumDaySpan)
         let defaultStart = calendar.date(byAdding: .day, value: -(span - 1), to: normalizedToday) ?? normalizedToday
-        let earliestStored = entriesByDay.compactMap { key, entries -> Date? in
+        let earliestLocal = entriesByDay.compactMap { key, entries -> Date? in
             guard !entries.isEmpty else { return nil }
             return ProteinDayKey.date(from: key, calendar: calendar)
         }.min()
+        let earliestExtra = extraGramsByDay.compactMap { key, grams -> Date? in
+            guard grams > 0 else { return nil }
+            return ProteinDayKey.date(from: key, calendar: calendar)
+        }.min()
+        let earliestStored = [earliestLocal, earliestExtra].compactMap { $0 }.min()
 
         var startDate = min(defaultStart, normalizedSelected)
         if let earliestStored {
@@ -258,12 +264,13 @@ enum ProteinLogCodec {
         while cursor <= normalizedToday {
             let key = ProteinDayKey.key(for: cursor, calendar: calendar)
             let dayEntries = entriesByDay[key] ?? []
-            let total = dayEntries.reduce(0) { $0 + $1.grams }
+            let localTotal = dayEntries.reduce(0) { $0 + $1.grams }
+            let extraTotal = max(0, extraGramsByDay[key] ?? 0)
             summaries.append(
                 DailyProteinSummary(
                     dayKey: key,
                     date: cursor,
-                    totalGrams: total,
+                    totalGrams: localTotal + extraTotal,
                     entryCount: dayEntries.count
                 )
             )

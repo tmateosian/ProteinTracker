@@ -197,4 +197,105 @@ struct ProteinTrackerTests {
         #expect(ProteinInputParser.parseGrams(from: "-10") == nil)
         #expect(ProteinInputParser.parseGrams(from: "abc") == nil)
     }
+
+    @Test func externalHealthEntriesCombineWithLocalChartDaysWithoutOverwritingLocalOnly() {
+        let dec12 = makeDate(year: 2026, month: 12, day: 12, hour: 12)
+        let dec13 = makeDate(year: 2026, month: 12, day: 13, hour: 9)
+
+        var store: [String: [ProteinEntry]] = [:]
+        store = ProteinLogCodec.adding(
+            ProteinEntry(name: "Shake", grams: 25, timestamp: dec13),
+            on: dec13,
+            to: store,
+            calendar: testCalendar
+        )
+
+        let externalEntries = [
+            ExternalProteinEntry(
+                id: "ext-1",
+                title: "Lunch",
+                sourceName: "MyFitnessPal",
+                grams: 40,
+                timestamp: dec13
+            ),
+            ExternalProteinEntry(
+                id: "ext-2",
+                title: "Dinner",
+                sourceName: "Cronometer",
+                grams: 35,
+                timestamp: dec12
+            )
+        ]
+        let grouped = HealthKitProteinMerge.groupExternalEntries(externalEntries, calendar: testCalendar)
+        let extraByDay = HealthKitProteinMerge.externalGramsByDay(from: grouped)
+
+        let localOnlyDays = ProteinLogCodec.chartDays(
+            endingOn: dec13,
+            selectedDate: dec13,
+            minimumDaySpan: 7,
+            in: store,
+            calendar: testCalendar
+        )
+        #expect(localOnlyDays.last?.totalGrams == 25)
+        #expect(localOnlyDays[localOnlyDays.count - 2].totalGrams == 0)
+
+        let combinedDays = ProteinLogCodec.chartDays(
+            endingOn: dec13,
+            selectedDate: dec13,
+            minimumDaySpan: 7,
+            in: store,
+            extraGramsByDay: extraByDay,
+            calendar: testCalendar
+        )
+        #expect(combinedDays.last?.totalGrams == 65)
+        #expect(combinedDays[combinedDays.count - 2].totalGrams == 35)
+    }
+
+    @Test func externalEntryGroupingAndRoundingBehavesCorrectly() {
+        let morning = makeDate(year: 2026, month: 12, day: 13, hour: 8)
+        let evening = makeDate(year: 2026, month: 12, day: 13, hour: 19)
+
+        #expect(HealthKitProteinMerge.roundedGrams(from: 24.6) == 25)
+        #expect(HealthKitProteinMerge.roundedGrams(from: 0.4) == nil)
+        #expect(HealthKitProteinMerge.roundedGrams(from: 0) == nil)
+        #expect(HealthKitProteinMerge.roundedGrams(from: .nan) == nil)
+
+        #expect(HealthKitProteinMerge.externalTitle(foodTypeMetadata: "  Greek Yogurt ", sourceName: "MyFitnessPal") == "Greek Yogurt")
+        #expect(HealthKitProteinMerge.externalTitle(foodTypeMetadata: nil, sourceName: "Cronometer") == "Cronometer")
+        #expect(HealthKitProteinMerge.externalTitle(foodTypeMetadata: "", sourceName: "") == "Apple Health")
+
+        let entries = [
+            ExternalProteinEntry(id: "1", title: "Eggs", sourceName: "MFP", grams: 12, timestamp: morning),
+            ExternalProteinEntry(id: "2", title: "Steak", sourceName: "MFP", grams: 42, timestamp: evening)
+        ]
+        let grouped = HealthKitProteinMerge.groupExternalEntries(entries, calendar: testCalendar)
+        let dec13Key = ProteinDayKey.key(for: morning, calendar: testCalendar)
+        #expect(grouped[dec13Key]?.map(\.id) == ["2", "1"])
+        #expect(HealthKitProteinMerge.externalGramsByDay(from: grouped)[dec13Key] == 54)
+    }
+
+    @Test func reconciliationPlanHandlesUnchangedEditedOrphanedAndNewEntries() {
+        let dec13 = makeDate(year: 2026, month: 12, day: 13, hour: 10)
+        let unchanged = ProteinEntry(name: "Shake", grams: 25, timestamp: dec13)
+        let edited = ProteinEntry(name: "Chicken Breast", grams: 40, timestamp: dec13)
+        let unsynced = ProteinEntry(name: "Eggs", grams: 18, timestamp: dec13)
+
+        let existingOwnSamples = [
+            OwnHealthSampleRecord(sampleIndex: 0, externalUUID: unchanged.id.uuidString, grams: 25, foodName: "Shake", timestamp: dec13),
+            OwnHealthSampleRecord(sampleIndex: 1, externalUUID: unchanged.id.uuidString, grams: 25, foodName: "Shake", timestamp: dec13),
+            OwnHealthSampleRecord(sampleIndex: 2, externalUUID: edited.id.uuidString, grams: 30, foodName: "Chicken", timestamp: dec13),
+            OwnHealthSampleRecord(sampleIndex: 3, externalUUID: UUID().uuidString, grams: 15, foodName: "Deleted Item", timestamp: dec13)
+        ]
+
+        let plan = HealthKitProteinMerge.makeReconciliationPlan(
+            localEntries: [unchanged, edited, unsynced],
+            existingOwnSamples: existingOwnSamples,
+            calendar: testCalendar
+        )
+
+        // Index 0 kept; index 1 (duplicate), 2 (stale edited), 3 (orphaned) deleted.
+        #expect(plan.deleteIndices == [1, 2, 3])
+        // `edited` and `unsynced` need to be saved; `unchanged` is already up to date.
+        #expect(plan.entriesToSave == [edited, unsynced])
+    }
 }

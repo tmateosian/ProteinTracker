@@ -28,6 +28,10 @@ struct ContentView: View {
     @AppStorage("dailyProteinGoal") private var dailyGoal: Int = 150
     @AppStorage("proteinEntriesByDayJSON") private var entriesByDayJSON: String = ""
     @AppStorage("todayProteinEntriesJSON") private var legacyEntriesJSON: String = "[]"
+    @AppStorage("appleHealthSyncEnabled") private var appleHealthSyncEnabled: Bool = false
+
+    @StateObject private var healthManager = HealthKitProteinManager()
+    @State private var lastSyncedStartDate: Date?
 
     @State private var todayStart: Date
     @State private var selectedDate: Date
@@ -72,11 +76,20 @@ struct ContentView: View {
     var body: some View {
         let currentByDay = entriesByDay
         let currentEntries = ProteinLogCodec.entries(for: selectedDate, in: currentByDay, calendar: calendar)
-        let consumed = currentEntries.reduce(0) { $0 + $1.grams }
+        let localConsumed = currentEntries.reduce(0) { $0 + $1.grams }
+        let externalEntries = appleHealthSyncEnabled
+            ? healthManager.externalEntries(for: selectedDate, calendar: calendar)
+            : []
+        let externalConsumed = externalEntries.reduce(0) { $0 + $1.grams }
+        let consumed = localConsumed + externalConsumed
+        let externalGramsByDay = appleHealthSyncEnabled
+            ? healthManager.externalGramsByDay
+            : [:]
         let chartDays = ProteinLogCodec.chartDays(
             endingOn: todayStart,
             selectedDate: selectedDate,
             in: currentByDay,
+            extraGramsByDay: externalGramsByDay,
             calendar: calendar
         )
         let selectedDayKey = ProteinDayKey.key(for: selectedDate, calendar: calendar)
@@ -87,7 +100,10 @@ struct ContentView: View {
                 dateSwitcherBar(chartDays: chartDays)
                 burnDownHeroCard(consumed: consumed)
                 entryControlsCard
-                dailyLogCard(entries: currentEntries)
+                if HealthKitProteinManager.isHealthDataAvailable {
+                    appleHealthSyncCard
+                }
+                dailyLogCard(entries: currentEntries, externalEntries: externalEntries)
                 weeklyChartCard(
                     chartDays: chartDays,
                     selectedDayKey: selectedDayKey,
@@ -101,14 +117,24 @@ struct ContentView: View {
         .onAppear {
             migrateLegacyStorageIfNeeded()
             refreshCurrentDayIfNeeded()
+            refreshHealthSyncOnLifecycle()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 refreshCurrentDayIfNeeded()
+                refreshHealthSyncOnLifecycle()
+            }
+        }
+        .onChange(of: selectedDate) { _, _ in
+            if appleHealthSyncEnabled,
+               let startDate = visibleSyncStartDate(),
+               lastSyncedStartDate.map({ startDate < $0 }) ?? true {
+                refreshHealthSyncOnLifecycle()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             refreshCurrentDayIfNeeded()
+            refreshHealthSyncOnLifecycle()
         }
         .sheet(item: $editingEntry) { entry in
             EditProteinEntrySheet(entry: entry) { updatedEntry in
@@ -121,7 +147,11 @@ struct ContentView: View {
                 resetSelectedDay()
             }
         } message: {
-            Text("This will clear all \(currentEntries.count) logged \(currentEntries.count == 1 ? "entry" : "entries") (\(consumed)g) for \(shortDateLabel(for: selectedDate)) and restore the remaining target to \(dailyGoal)g.")
+            if externalConsumed > 0 {
+                Text("This will clear your \(currentEntries.count) logged \(currentEntries.count == 1 ? "entry" : "entries") (\(localConsumed)g) for \(shortDateLabel(for: selectedDate)). External Apple Health entries (\(externalConsumed)g) are unaffected.")
+            } else {
+                Text("This will clear all \(currentEntries.count) logged \(currentEntries.count == 1 ? "entry" : "entries") (\(localConsumed)g) for \(shortDateLabel(for: selectedDate)) and restore the remaining target to \(dailyGoal)g.")
+            }
         }
     }
 
@@ -510,17 +540,61 @@ struct ContentView: View {
         .background(cardBackground)
     }
 
+    // MARK: - Apple Health Sync
+
+    private var healthSyncToggleBinding: Binding<Bool> {
+        Binding(
+            get: { appleHealthSyncEnabled },
+            set: { newValue in
+                handleHealthSyncToggleChange(newValue)
+            }
+        )
+    }
+
+    private var appleHealthSyncCard: some View {
+        Toggle(isOn: healthSyncToggleBinding) {
+            HStack(spacing: 10) {
+                Image(systemName: "heart.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.pink)
+                    .frame(width: 24)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Sync with Apple Health")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+
+                    if appleHealthSyncEnabled {
+                        Text("Reads external sources & saves logged protein")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .tint(.pink)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
+    }
+
     // MARK: - Daily Log
 
-    private func dailyLogCard(entries: [ProteinEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private func dailyLogCard(
+        entries: [ProteinEntry],
+        externalEntries: [ExternalProteinEntry]
+    ) -> some View {
+        let totalCount = entries.count + externalEntries.count
+
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 HStack(spacing: 8) {
                     Text(dailyLogTitle)
                         .font(.headline)
 
-                    if !entries.isEmpty {
-                        Text("\(entries.count)")
+                    if totalCount > 0 {
+                        Text("\(totalCount)")
                             .font(.caption.bold().monospacedDigit())
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -539,7 +613,7 @@ struct ContentView: View {
                 .disabled(entries.isEmpty)
             }
 
-            if entries.isEmpty {
+            if entries.isEmpty && externalEntries.isEmpty {
                 VStack(spacing: 6) {
                     Image(systemName: "tray")
                         .font(.title2)
@@ -564,12 +638,61 @@ struct ContentView: View {
                                 .padding(.vertical, 4)
                         }
                     }
+
+                    if !externalEntries.isEmpty {
+                        if !entries.isEmpty {
+                            Divider()
+                                .padding(.vertical, 8)
+                        }
+
+                        HStack(spacing: 6) {
+                            Image(systemName: "heart.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.pink)
+                            Text("Apple Health")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.bottom, 4)
+
+                        ForEach(Array(externalEntries.enumerated()), id: \.element.id) { index, externalEntry in
+                            externalEntryRow(externalEntry)
+
+                            if index < externalEntries.count - 1 {
+                                Divider()
+                                    .padding(.vertical, 4)
+                            }
+                        }
+                    }
                 }
             }
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(cardBackground)
+    }
+
+    private func externalEntryRow(_ entry: ExternalProteinEntry) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                Text("\(entry.sourceName) · \(entry.timestamp.formatted(date: .omitted, time: .shortened))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Text("+\(entry.grams)g")
+                .font(.subheadline.bold().monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 6)
     }
 
     private func entryRow(_ entry: ProteinEntry) -> some View {
@@ -915,21 +1038,135 @@ struct ContentView: View {
         let newEntry = ProteinEntry(name: name, grams: grams, timestamp: timestamp)
         let updated = ProteinLogCodec.adding(newEntry, on: selectedDate, to: entriesByDay, calendar: calendar)
         saveEntriesByDay(updated)
+
+        if appleHealthSyncEnabled {
+            Task {
+                await healthManager.saveEntry(newEntry)
+            }
+        }
     }
 
     private func updateEntry(_ entry: ProteinEntry) {
         let updated = ProteinLogCodec.updating(entry, on: selectedDate, in: entriesByDay, calendar: calendar)
         saveEntriesByDay(updated)
+
+        if appleHealthSyncEnabled {
+            Task {
+                await healthManager.updateEntry(entry)
+            }
+        }
     }
 
     private func deleteEntry(_ entry: ProteinEntry) {
         let updated = ProteinLogCodec.deleting(entryID: entry.id, on: selectedDate, from: entriesByDay, calendar: calendar)
         saveEntriesByDay(updated)
+
+        if appleHealthSyncEnabled {
+            let entryID = entry.id
+            Task {
+                await healthManager.deleteEntry(id: entryID)
+            }
+        }
     }
 
     private func resetSelectedDay() {
         let updated = ProteinLogCodec.clearingDay(selectedDate, in: entriesByDay, calendar: calendar)
         saveEntriesByDay(updated)
+
+        if appleHealthSyncEnabled {
+            let targetDate = selectedDate
+            Task {
+                await healthManager.deleteEntries(on: targetDate, calendar: calendar)
+            }
+        }
+    }
+
+    private func visibleSyncStartDate() -> Date? {
+        let currentByDay = entriesByDay
+        let chartDays = ProteinLogCodec.chartDays(
+            endingOn: todayStart,
+            selectedDate: selectedDate,
+            in: currentByDay,
+            extraGramsByDay: appleHealthSyncEnabled ? healthManager.externalGramsByDay : [:],
+            calendar: calendar
+        )
+        return chartDays.first?.date ?? ProteinDayKey.normalize(selectedDate, calendar: calendar)
+    }
+
+    private func handleHealthSyncToggleChange(_ newValue: Bool) {
+        guard newValue else {
+            appleHealthSyncEnabled = false
+            lastSyncedStartDate = nil
+            healthManager.clearExternalCache()
+            return
+        }
+
+        guard HealthKitProteinManager.isHealthDataAvailable else {
+            appleHealthSyncEnabled = false
+            lastSyncedStartDate = nil
+            healthManager.clearExternalCache()
+            return
+        }
+
+        appleHealthSyncEnabled = true
+        Task {
+            let authorized = await healthManager.requestAuthorization()
+            guard appleHealthSyncEnabled else { return }
+
+            guard authorized else {
+                withAnimation(.snappy(duration: 0.2)) {
+                    appleHealthSyncEnabled = false
+                }
+                lastSyncedStartDate = nil
+                healthManager.clearExternalCache()
+                return
+            }
+
+            let snapshot = entriesByDay
+            let startDate = visibleSyncStartDate() ?? ProteinDayKey.normalize(selectedDate, calendar: calendar)
+            let endDate = todayStart
+            await healthManager.syncVisibleDates(
+                from: startDate,
+                through: endDate,
+                localEntriesByDay: snapshot,
+                reconcileLocalEntries: true,
+                calendar: calendar
+            )
+            if appleHealthSyncEnabled {
+                lastSyncedStartDate = startDate
+            }
+        }
+    }
+
+    private func refreshHealthSyncOnLifecycle() {
+        guard appleHealthSyncEnabled else {
+            healthManager.clearExternalCache()
+            return
+        }
+
+        guard HealthKitProteinManager.isHealthDataAvailable,
+              healthManager.isWriteAuthorizedWithoutPrompting else {
+            appleHealthSyncEnabled = false
+            lastSyncedStartDate = nil
+            healthManager.clearExternalCache()
+            return
+        }
+
+        let snapshot = entriesByDay
+        let startDate = visibleSyncStartDate() ?? ProteinDayKey.normalize(selectedDate, calendar: calendar)
+        let endDate = todayStart
+        Task {
+            await healthManager.syncVisibleDates(
+                from: startDate,
+                through: endDate,
+                localEntriesByDay: snapshot,
+                reconcileLocalEntries: true,
+                calendar: calendar
+            )
+            if appleHealthSyncEnabled {
+                lastSyncedStartDate = startDate
+            }
+        }
     }
 
     private func saveEntriesByDay(_ updated: [String: [ProteinEntry]]) {
