@@ -6,6 +6,12 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		22CC521030C8943000A8B3A7 /* FirebaseAILogic in Frameworks */ = {isa = PBXBuildFile; productRef = 22CC521130C8943000A8B3A7 /* FirebaseAILogic */; };
+		22CC521230C8943000A8B3A7 /* FirebaseCore in Frameworks */ = {isa = PBXBuildFile; productRef = 22CC521330C8943000A8B3A7 /* FirebaseCore */; };
+		22CC521430C8943000A8B3A7 /* FirebaseAppCheck in Frameworks */ = {isa = PBXBuildFile; productRef = 22CC521530C8943000A8B3A7 /* FirebaseAppCheck */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		22CC51EF30C8943000A8B3A7 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -52,6 +58,9 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				22CC521030C8943000A8B3A7 /* FirebaseAILogic in Frameworks */,
+				22CC521230C8943000A8B3A7 /* FirebaseCore in Frameworks */,
+				22CC521430C8943000A8B3A7 /* FirebaseAppCheck in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -112,6 +121,9 @@
 			);
 			name = ProteinTracker;
 			packageProductDependencies = (
+				22CC521130C8943000A8B3A7 /* FirebaseAILogic */,
+				22CC521330C8943000A8B3A7 /* FirebaseCore */,
+				22CC521530C8943000A8B3A7 /* FirebaseAppCheck */,
 			);
 			productName = ProteinTracker;
 			productReference = 22CC51E130C8942D00A8B3A7 /* ProteinTracker.app */;
@@ -195,6 +207,9 @@
 			);
 			mainGroup = 22CC51D830C8942D00A8B3A7;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				22CC520F30C8943000A8B3A7 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 22CC51E230C8942D00A8B3A7 /* Products */;
 			projectDirPath = "";
@@ -395,13 +410,14 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_ENTITLEMENTS = ProteinTracker/ProteinTracker.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = 67P293LV4Y;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Tim's Protein Tracker";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read your daily dietary protein from Apple Health.";
 				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save your logged protein entries to Apple Health.";
@@ -445,13 +461,14 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_ENTITLEMENTS = ProteinTracker/ProteinTracker.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = 67P293LV4Y;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "Tim's Protein Tracker";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSHealthShareUsageDescription = "Read your daily dietary protein from Apple Health.";
 				INFOPLIST_KEY_NSHealthUpdateUsageDescription = "Save your logged protein entries to Apple Health.";
@@ -629,6 +646,35 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		22CC520F30C8943000A8B3A7 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/firebase/firebase-ios-sdk";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 12.5.0;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		22CC521130C8943000A8B3A7 /* FirebaseAILogic */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 22CC520F30C8943000A8B3A7 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			productName = FirebaseAILogic;
+		};
+		22CC521330C8943000A8B3A7 /* FirebaseCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 22CC520F30C8943000A8B3A7 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			productName = FirebaseCore;
+		};
+		22CC521530C8943000A8B3A7 /* FirebaseAppCheck */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 22CC520F30C8943000A8B3A7 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
+			productName = FirebaseAppCheck;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 22CC51D930C8942D00A8B3A7 /* Project object */;
 }

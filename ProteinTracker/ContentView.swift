@@ -8,13 +8,6 @@
 import Charts
 import SwiftUI
 
-private struct QuickProteinPreset: Identifiable {
-    let id = UUID()
-    let title: String
-    let grams: Int
-    let symbol: String
-}
-
 struct ContentView: View {
     private enum FocusedField: Hashable {
         case food
@@ -22,6 +15,10 @@ struct ContentView: View {
     }
 
     private let calendar = Calendar.current
+    private let estimatorService = ProteinEstimatorService()
+    private let quickPresetColumns = [
+        GridItem(.adaptive(minimum: 145), spacing: 10)
+    ]
 
     @Environment(\.scenePhase) private var scenePhase
 
@@ -29,6 +26,7 @@ struct ContentView: View {
     @AppStorage("proteinEntriesByDayJSON") private var entriesByDayJSON: String = ""
     @AppStorage("todayProteinEntriesJSON") private var legacyEntriesJSON: String = "[]"
     @AppStorage("appleHealthSyncEnabled") private var appleHealthSyncEnabled: Bool = false
+    @AppStorage("quickAddPresetsJSON") private var quickPresetsJSON: String = ""
 
     @StateObject private var healthManager = HealthKitProteinManager()
     @State private var lastSyncedStartDate: Date?
@@ -39,16 +37,19 @@ struct ContentView: View {
 
     @State private var foodInput: String = ""
     @State private var gramsInput: String = ""
+    @State private var isEstimatingProtein: Bool = false
+    @State private var isAIEstimatedValue: Bool = false
+    @State private var estimationErrorMessage: String?
+    @State private var suppressNextGramsEditReset: Bool = false
+    @State private var estimationTask: Task<Void, Never>?
     @State private var editingEntry: ProteinEntry?
     @State private var isEditingGoal: Bool = false
     @State private var showingResetAlert: Bool = false
     @FocusState private var focusedField: FocusedField?
 
-    private let quickPresets: [QuickProteinPreset] = [
-        QuickProteinPreset(title: "Shake", grams: 25, symbol: "bolt.fill"),
-        QuickProteinPreset(title: "Chicken/Meat", grams: 30, symbol: "fork.knife"),
-        QuickProteinPreset(title: "Egg", grams: 6, symbol: "oval.fill")
-    ]
+    private var quickPresets: [QuickAddPreset] {
+        QuickAddPresetCodec.decode(from: quickPresetsJSON)
+    }
 
     init() {
         let initialToday = ProteinDayKey.normalize(Date(), calendar: Calendar.current)
@@ -428,10 +429,10 @@ struct ContentView: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            LazyVGrid(columns: quickPresetColumns, spacing: 10) {
                 ForEach(quickPresets) { preset in
                     Button {
-                        logFood(name: preset.title, grams: preset.grams)
+                        logQuickPreset(preset)
                     } label: {
                         VStack(spacing: 4) {
                             HStack(spacing: 4) {
@@ -445,12 +446,13 @@ struct ContentView: View {
                             Text(preset.title)
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.primary)
-                                .lineLimit(1)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
                                 .minimumScaleFactor(0.85)
                         }
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, minHeight: 54)
                         .padding(.vertical, 10)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 8)
                         .background(
                             Color.primary.opacity(0.05),
                             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -466,7 +468,6 @@ struct ContentView: View {
 
             Divider()
 
-            // Structured cleanly so a Gemini API auto-estimate call can populate `gramsInput` from `foodInput`.
             VStack(alignment: .leading, spacing: 10) {
                 Text("Log Food")
                     .font(.subheadline.weight(.semibold))
@@ -477,6 +478,12 @@ struct ContentView: View {
                         .textFieldStyle(.plain)
                         .focused($focusedField, equals: .food)
                         .submitLabel(.next)
+                        .onChange(of: foodInput) { _, _ in
+                            estimationTask?.cancel()
+                            estimationTask = nil
+                            isEstimatingProtein = false
+                            estimationErrorMessage = nil
+                        }
                         .onSubmit {
                             if parsedGrams != nil {
                                 addCustomEntry()
@@ -507,8 +514,18 @@ struct ContentView: View {
                             .monospacedDigit()
                             .focused($focusedField, equals: .grams)
                             .submitLabel(.done)
+                            .onChange(of: gramsInput) { _, _ in
+                                if suppressNextGramsEditReset {
+                                    suppressNextGramsEditReset = false
+                                } else {
+                                    isAIEstimatedValue = false
+                                    estimationErrorMessage = nil
+                                }
+                            }
                             .onSubmit {
-                                addCustomEntry()
+                                if parsedGrams != nil {
+                                    addCustomEntry()
+                                }
                             }
                             #if os(iOS)
                             .keyboardType(.numberPad)
@@ -523,15 +540,52 @@ struct ContentView: View {
                     .background(fieldBackground)
 
                     Button {
-                        addCustomEntry()
+                        if parsedGrams != nil {
+                            addCustomEntry()
+                        } else if canEstimateProtein {
+                            estimateProtein()
+                        }
                     } label: {
-                        Text("Add")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 10)
+                        HStack(spacing: 5) {
+                            if isEstimatingProtein {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if canEstimateProtein && parsedGrams == nil {
+                                Image(systemName: "sparkles")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Est.")
+                            } else {
+                                Text("Add")
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: 52, minHeight: 22)
+                        .padding(.horizontal, 10)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .disabled(parsedGrams == nil)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(!isPrimaryActionEnabled)
+                }
+
+                if isAIEstimatedValue {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.caption2)
+                        Text("Estimated by Gemini — review or tap Add")
+                            .font(.caption)
+                    }
+                    .foregroundStyle(.secondary)
+                } else if let estimationErrorMessage {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                        Text(estimationErrorMessage)
+                            .font(.caption)
+                    }
+                    .foregroundStyle(.orange)
                 }
             }
         }
@@ -1021,14 +1075,67 @@ struct ContentView: View {
         }
     }
 
+    private var trimmedFoodInput: String {
+        foodInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedGramsInput: String {
+        gramsInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canEstimateProtein: Bool {
+        !trimmedFoodInput.isEmpty && trimmedGramsInput.isEmpty
+    }
+
+    private var isPrimaryActionEnabled: Bool {
+        !isEstimatingProtein && (parsedGrams != nil || canEstimateProtein)
+    }
+
+    private func estimateProtein() {
+        let query = trimmedFoodInput
+        guard !query.isEmpty, trimmedGramsInput.isEmpty else { return }
+
+        estimationTask?.cancel()
+        isEstimatingProtein = true
+        estimationErrorMessage = nil
+
+        estimationTask = Task {
+            do {
+                let estimatedGrams = try await estimatorService.estimateProteinGrams(for: query)
+                guard !Task.isCancelled else { return }
+                suppressNextGramsEditReset = true
+                gramsInput = "\(estimatedGrams)"
+                isAIEstimatedValue = true
+                isEstimatingProtein = false
+                estimationTask = nil
+            } catch is CancellationError {
+                isEstimatingProtein = false
+                estimationTask = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                isEstimatingProtein = false
+                isAIEstimatedValue = false
+                estimationErrorMessage = error.localizedDescription
+                estimationTask = nil
+            }
+        }
+    }
+
+    private func logQuickPreset(_ preset: QuickAddPreset) {
+        logFood(name: preset.title, grams: preset.grams)
+        let updated = QuickAddPresetCodec.recordingUsage(of: preset.id, in: quickPresets)
+        quickPresetsJSON = QuickAddPresetCodec.encode(updated)
+    }
+
     private func addCustomEntry() {
         guard let grams = parsedGrams else { return }
-        let trimmedName = foodInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let entryName = trimmedName.isEmpty ? "Protein Entry" : trimmedName
+        let entryName = trimmedFoodInput.isEmpty ? "Protein Entry" : trimmedFoodInput
 
         logFood(name: entryName, grams: grams)
         foodInput = ""
         gramsInput = ""
+        isAIEstimatedValue = false
+        estimationErrorMessage = nil
         focusedField = nil
     }
 

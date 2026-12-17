@@ -298,4 +298,57 @@ struct ProteinTrackerTests {
         // `edited` and `unsynced` need to be saved; `unchanged` is already up to date.
         #expect(plan.entriesToSave == [edited, unsynced])
     }
+
+    @Test func quickAddPresetsMatchRequestedSixAndRoundTripCodably() {
+        let defaults = QuickAddPreset.defaultPresets
+        #expect(defaults.count == 6)
+        #expect(defaults.map { "\($0.title):\($0.grams)" } == [
+            "Protein bar or Yogurt:20",
+            "RX Bar:12",
+            "Protein Shake:30",
+            "1 Egg/Egg White:6",
+            "4oz Chicken/Steak:30",
+            "1/2 Cup Cottage Cheese:14"
+        ])
+        #expect(defaults[2].symbol == "waterbottle.fill")
+
+        let updated = QuickAddPresetCodec.recordingUsage(of: defaults[2].id, in: defaults)
+        let encoded = QuickAddPresetCodec.encode(updated)
+        let decoded = QuickAddPresetCodec.decode(from: encoded)
+        #expect(decoded == updated)
+        #expect(decoded[2].usageCount == 1)
+        #expect(QuickAddPresetCodec.decode(from: "") == defaults)
+
+        var legacyDefaults = defaults
+        legacyDefaults[0].title = "Protein Bar"
+        legacyDefaults[2].symbol = "cup.and.saucer.fill"
+        let migrated = QuickAddPresetCodec.decode(from: QuickAddPresetCodec.encode(legacyDefaults))
+        #expect(migrated[0].title == "Protein bar or Yogurt")
+        #expect(migrated[2].symbol == "waterbottle.fill")
+    }
+
+    @Test func estimationParserExtractsPositiveWholeIntegerGrams() {
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: "28") == 28)
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: " 28\n") == 28)
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: "28g") == 28)
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: "Approx. 27.6 grams") == 28)
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: "") == nil)
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: "0") == nil)
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: "Unknown") == nil)
+        #expect(ProteinEstimationParser.parseEstimatedGrams(from: "6000") == nil)
+    }
+
+    @Test func estimatorServiceRejectsBlankFoodDescription() async {
+        #expect(ProteinEstimatorService.modelName == "gemini-3.5-flash-lite")
+
+        let service = ProteinEstimatorService()
+        do {
+            _ = try await service.estimateProteinGrams(for: "   ")
+            Issue.record("Expected emptyFoodDescription error")
+        } catch let error as ProteinEstimatorError {
+            #expect(error == .emptyFoodDescription)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
 }
