@@ -37,8 +37,6 @@ struct ProteinTrackerTests {
 
         let chartDays = ProteinLogCodec.chartDays(
             endingOn: today,
-            selectedDate: today,
-            minimumDaySpan: 7,
             in: store,
             calendar: testCalendar
         )
@@ -133,60 +131,36 @@ struct ProteinTrackerTests {
         #expect(ProteinLogCodec.migrateLegacyEntries(from: "[]", calendar: testCalendar).isEmpty)
     }
 
-    @Test func chartWindowDefaultsToSevenDaysEndingOnTodayAndSynchronizesSelection() {
-        let dec13 = makeDate(year: 2026, month: 12, day: 13)
-        let dec07 = makeDate(year: 2026, month: 12, day: 7)
-        let dec03 = makeDate(year: 2026, month: 12, day: 3)
+    @Test func chartWindowAlwaysBuildsSevenConsecutiveDaysEndingOnSelectedDate() {
+        let dec17 = makeDate(year: 2026, month: 12, day: 17) // Thursday
+        let dec16 = makeDate(year: 2026, month: 12, day: 16) // Wednesday
+        let dec15 = makeDate(year: 2026, month: 12, day: 15) // Tuesday
 
         var store: [String: [ProteinEntry]] = [:]
-        store = ProteinLogCodec.adding(ProteinEntry(name: "Steak", grams: 50, timestamp: dec03), on: dec03, to: store, calendar: testCalendar)
-        store = ProteinLogCodec.adding(ProteinEntry(name: "Shake", grams: 30, timestamp: dec13), on: dec13, to: store, calendar: testCalendar)
+        store = ProteinLogCodec.adding(ProteinEntry(name: "Steak", grams: 50, timestamp: dec15), on: dec15, to: store, calendar: testCalendar)
+        store = ProteinLogCodec.adding(ProteinEntry(name: "Chicken", grams: 35, timestamp: dec16), on: dec16, to: store, calendar: testCalendar)
+        store = ProteinLogCodec.adding(ProteinEntry(name: "Shake", grams: 30, timestamp: dec17), on: dec17, to: store, calendar: testCalendar)
 
-        let chartDays = ProteinLogCodec.chartDays(
-            endingOn: dec13,
-            selectedDate: dec13,
-            minimumDaySpan: 30,
-            in: store,
-            calendar: testCalendar
-        )
+        // Viewing Thu (Dec 17): Fri Dec 11 ... Thu Dec 17 (Thu on far right)
+        let thuWindow = ProteinLogCodec.chartDays(endingOn: dec17, in: store, calendar: testCalendar)
+        #expect(thuWindow.map(\.dayKey) == [
+            "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"
+        ])
+        #expect(thuWindow.map(\.totalGrams) == [0, 0, 0, 0, 50, 35, 30])
 
-        #expect(chartDays.last?.dayKey == "2026-12-13")
-        #expect(chartDays.last?.totalGrams == 30)
+        // Navigating back 1 day to Wed (Dec 16): Thu Dec 10 ... Wed Dec 16 (Wed on far right)
+        let wedWindow = ProteinLogCodec.chartDays(endingOn: dec16, in: store, calendar: testCalendar)
+        #expect(wedWindow.map(\.dayKey) == [
+            "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16"
+        ])
+        #expect(wedWindow.map(\.totalGrams) == [0, 0, 0, 0, 0, 50, 35])
 
-        let defaultLeading = ProteinLogCodec.defaultScrollPositionKey(
-            endingOn: dec13,
-            in: chartDays,
-            calendar: testCalendar
-        )
-        #expect(defaultLeading == ProteinDayKey.key(for: dec07, calendar: testCalendar))
-
-        // Dec 10 is already inside Dec 7...Dec 13, so scroll window stays put.
-        let dec10 = makeDate(year: 2026, month: 12, day: 10)
-        let unchanged = ProteinLogCodec.adjustedScrollPositionKey(
-            currentLeadingKey: defaultLeading,
-            toReveal: dec10,
-            in: chartDays,
-            calendar: testCalendar
-        )
-        #expect(unchanged == defaultLeading)
-
-        // Dec 3 is earlier than Dec 7, so leading edge shifts left to reveal Dec 3.
-        let revealedEarlier = ProteinLogCodec.adjustedScrollPositionKey(
-            currentLeadingKey: defaultLeading,
-            toReveal: dec03,
-            in: chartDays,
-            calendar: testCalendar
-        )
-        #expect(revealedEarlier == "2026-12-03")
-
-        // Jumping back to Today shifts window back so Today is at trailing edge (leading = Dec 7).
-        let revealedToday = ProteinLogCodec.adjustedScrollPositionKey(
-            currentLeadingKey: revealedEarlier,
-            toReveal: dec13,
-            in: chartDays,
-            calendar: testCalendar
-        )
-        #expect(revealedToday == "2026-12-07")
+        // Navigating back 2 days to Tue (Dec 15): Wed Dec 09 ... Tue Dec 15 (Tue on far right)
+        let tueWindow = ProteinLogCodec.chartDays(endingOn: dec15, in: store, calendar: testCalendar)
+        #expect(tueWindow.map(\.dayKey) == [
+            "2026-12-09", "2026-12-10", "2026-12-11", "2026-12-12", "2026-12-13", "2026-12-14", "2026-12-15"
+        ])
+        #expect(tueWindow.map(\.totalGrams) == [0, 0, 0, 0, 0, 0, 50])
     }
 
     @Test func inputParserAcceptsValidPositiveGramsAndRejectsInvalid() {
@@ -231,8 +205,6 @@ struct ProteinTrackerTests {
 
         let localOnlyDays = ProteinLogCodec.chartDays(
             endingOn: dec13,
-            selectedDate: dec13,
-            minimumDaySpan: 7,
             in: store,
             calendar: testCalendar
         )
@@ -241,8 +213,6 @@ struct ProteinTrackerTests {
 
         let combinedDays = ProteinLogCodec.chartDays(
             endingOn: dec13,
-            selectedDate: dec13,
-            minimumDaySpan: 7,
             in: store,
             extraGramsByDay: extraByDay,
             calendar: testCalendar

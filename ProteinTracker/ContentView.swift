@@ -33,7 +33,6 @@ struct ContentView: View {
 
     @State private var todayStart: Date
     @State private var selectedDate: Date
-    @State private var chartScrollPositionKey: String
 
     @State private var foodInput: String = ""
     @State private var gramsInput: String = ""
@@ -53,10 +52,8 @@ struct ContentView: View {
 
     init() {
         let initialToday = ProteinDayKey.normalize(Date(), calendar: Calendar.current)
-        let initialLeadingDay = Calendar.current.date(byAdding: .day, value: -6, to: initialToday) ?? initialToday
         _todayStart = State(initialValue: initialToday)
         _selectedDate = State(initialValue: initialToday)
-        _chartScrollPositionKey = State(initialValue: ProteinDayKey.key(for: initialLeadingDay, calendar: Calendar.current))
     }
 
     private var entriesByDay: [String: [ProteinEntry]] {
@@ -87,8 +84,7 @@ struct ContentView: View {
             ? healthManager.externalGramsByDay
             : [:]
         let chartDays = ProteinLogCodec.chartDays(
-            endingOn: todayStart,
-            selectedDate: selectedDate,
+            endingOn: selectedDate,
             in: currentByDay,
             extraGramsByDay: externalGramsByDay,
             calendar: calendar
@@ -98,7 +94,7 @@ struct ContentView: View {
         ScrollView {
             VStack(spacing: 20) {
                 headerBar
-                dateSwitcherBar(chartDays: chartDays)
+                dateSwitcherBar
                 burnDownHeroCard(consumed: consumed)
                 entryControlsCard
                 if HealthKitProteinManager.isHealthDataAvailable {
@@ -107,8 +103,7 @@ struct ContentView: View {
                 dailyLogCard(entries: currentEntries, externalEntries: externalEntries)
                 weeklyChartCard(
                     chartDays: chartDays,
-                    selectedDayKey: selectedDayKey,
-                    selectedConsumed: consumed
+                    selectedDayKey: selectedDayKey
                 )
             }
             .frame(maxWidth: 620)
@@ -197,10 +192,10 @@ struct ContentView: View {
 
     // MARK: - Date Switcher
 
-    private func dateSwitcherBar(chartDays: [DailyProteinSummary]) -> some View {
+    private var dateSwitcherBar: some View {
         HStack(spacing: 10) {
             Button {
-                stepSelectedDate(by: -1, chartDays: chartDays)
+                stepSelectedDate(by: -1)
             } label: {
                 Image(systemName: "chevron.left")
                     .font(.subheadline.weight(.semibold))
@@ -224,7 +219,7 @@ struct ContentView: View {
 
             if !isSelectedDateToday {
                 Button {
-                    jumpToToday(chartDays: chartDays)
+                    jumpToToday()
                 } label: {
                     Text("Today")
                         .font(.caption.weight(.semibold))
@@ -238,7 +233,7 @@ struct ContentView: View {
             }
 
             Button {
-                stepSelectedDate(by: 1, chartDays: chartDays)
+                stepSelectedDate(by: 1)
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.subheadline.weight(.semibold))
@@ -804,8 +799,7 @@ struct ContentView: View {
 
     private func weeklyChartCard(
         chartDays: [DailyProteinSummary],
-        selectedDayKey: String,
-        selectedConsumed: Int
+        selectedDayKey: String
     ) -> some View {
         let maxGrams = chartDays.map(\.totalGrams).max() ?? 0
         let yUpperBound = max(60, Int((Double(max(dailyGoal, maxGrams)) * 1.18).rounded(.up)))
@@ -815,38 +809,19 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Daily History")
                         .font(.headline)
-                    Text("Swipe horizontally for earlier days · Tap a bar to select")
+                    Text("Tap a bar or use top arrows for earlier days")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 Spacer()
 
-                Text("\(shortDateLabel(for: selectedDate)): \(selectedConsumed)g")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                Text("Goal \(dailyGoal)g")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
 
             Chart {
-                RuleMark(x: .value("Selected", selectedDayKey))
-                    .foregroundStyle(Color.accentColor.opacity(0.12))
-                    .lineStyle(StrokeStyle(lineWidth: 32))
-
-                RuleMark(y: .value("Daily Goal", dailyGoal))
-                    .foregroundStyle(Color.secondary.opacity(0.55))
-                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
-                    .annotation(position: .top, alignment: .trailing) {
-                        Text("Goal \(dailyGoal)g")
-                            .font(.caption2.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(.ultraThinMaterial, in: Capsule())
-                    }
-
                 ForEach(chartDays) { day in
                     let isSelected = day.dayKey == selectedDayKey
                     let reachedGoal = day.totalGrams >= dailyGoal && day.totalGrams > 0
@@ -863,10 +838,17 @@ struct ContentView: View {
                             .foregroundStyle(isSelected ? .primary : .secondary)
                     }
                 }
+
+                RuleMark(x: .value("Selected", selectedDayKey))
+                    .foregroundStyle(Color.accentColor.opacity(0.12))
+                    .lineStyle(StrokeStyle(lineWidth: 32))
+                    .zIndex(-1)
+
+                RuleMark(y: .value("Daily Goal", dailyGoal))
+                    .foregroundStyle(Color.secondary.opacity(0.55))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
             }
-            .chartScrollableAxes(.horizontal)
-            .chartXVisibleDomain(length: 7)
-            .chartScrollPosition(x: $chartScrollPositionKey)
+            .chartXScale(domain: chartDays.map(\.dayKey))
             .chartYScale(domain: 0...yUpperBound)
             .chartXAxis {
                 AxisMarks(values: chartDays.map(\.dayKey)) { value in
@@ -915,7 +897,7 @@ struct ContentView: View {
                             let relativeX = location.x - plotOriginX
                             if let tappedKey = proxy.value(atX: relativeX, as: String.self),
                                let tappedDate = ProteinDayKey.date(from: tappedKey, calendar: calendar) {
-                                selectDate(tappedDate, chartDays: chartDays, adjustScrollWindow: false)
+                                selectDate(tappedDate)
                             }
                         }
                 }
@@ -1010,35 +992,21 @@ struct ContentView: View {
 
     // MARK: - Date Navigation & Day Rollover
 
-    private func stepSelectedDate(by dayDelta: Int, chartDays: [DailyProteinSummary]) {
+    private func stepSelectedDate(by dayDelta: Int) {
         guard let candidate = calendar.date(byAdding: .day, value: dayDelta, to: selectedDate) else {
             return
         }
-        selectDate(candidate, chartDays: chartDays, adjustScrollWindow: true)
+        selectDate(candidate)
     }
 
-    private func jumpToToday(chartDays: [DailyProteinSummary]) {
-        selectDate(todayStart, chartDays: chartDays, adjustScrollWindow: true)
+    private func jumpToToday() {
+        selectDate(todayStart)
     }
 
-    private func selectDate(_ date: Date, chartDays: [DailyProteinSummary], adjustScrollWindow: Bool) {
+    private func selectDate(_ date: Date) {
         let clamped = ProteinDayKey.clampToToday(date, today: todayStart, calendar: calendar)
         withAnimation(.snappy(duration: 0.25)) {
             selectedDate = clamped
-            if adjustScrollWindow {
-                let updatedChartDays = ProteinLogCodec.chartDays(
-                    endingOn: todayStart,
-                    selectedDate: clamped,
-                    in: entriesByDay,
-                    calendar: calendar
-                )
-                chartScrollPositionKey = ProteinLogCodec.adjustedScrollPositionKey(
-                    currentLeadingKey: chartScrollPositionKey,
-                    toReveal: clamped,
-                    in: updatedChartDays,
-                    calendar: calendar
-                )
-            }
         }
     }
 
@@ -1050,17 +1018,6 @@ struct ContentView: View {
         todayStart = newToday
         if wasViewingPreviousToday || selectedDate > newToday {
             selectedDate = newToday
-            let updatedChartDays = ProteinLogCodec.chartDays(
-                endingOn: newToday,
-                selectedDate: newToday,
-                in: entriesByDay,
-                calendar: calendar
-            )
-            chartScrollPositionKey = ProteinLogCodec.defaultScrollPositionKey(
-                endingOn: newToday,
-                in: updatedChartDays,
-                calendar: calendar
-            )
         }
     }
 
@@ -1191,8 +1148,7 @@ struct ContentView: View {
     private func visibleSyncStartDate() -> Date? {
         let currentByDay = entriesByDay
         let chartDays = ProteinLogCodec.chartDays(
-            endingOn: todayStart,
-            selectedDate: selectedDate,
+            endingOn: selectedDate,
             in: currentByDay,
             extraGramsByDay: appleHealthSyncEnabled ? healthManager.externalGramsByDay : [:],
             calendar: calendar

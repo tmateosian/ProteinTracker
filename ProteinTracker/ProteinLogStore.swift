@@ -227,102 +227,29 @@ enum ProteinLogCodec {
         return updated
     }
 
-    /// Builds a contiguous series of daily summaries ending on `today`. Days without entries evaluate to 0.
+    /// Builds exactly 7 consecutive daily summaries ending on `selectedDate` (`selectedDate - 6` through `selectedDate`).
     static func chartDays(
-        endingOn today: Date,
-        selectedDate: Date,
-        minimumDaySpan: Int = 90,
+        endingOn selectedDate: Date,
         in entriesByDay: [String: [ProteinEntry]],
         extraGramsByDay: [String: Int] = [:],
         calendar: Calendar = .current
     ) -> [DailyProteinSummary] {
-        let normalizedToday = ProteinDayKey.normalize(today, calendar: calendar)
-        let normalizedSelected = ProteinDayKey.clampToToday(selectedDate, today: normalizedToday, calendar: calendar)
-
-        let span = max(7, minimumDaySpan)
-        let defaultStart = calendar.date(byAdding: .day, value: -(span - 1), to: normalizedToday) ?? normalizedToday
-        let earliestLocal = entriesByDay.compactMap { key, entries -> Date? in
-            guard !entries.isEmpty else { return nil }
-            return ProteinDayKey.date(from: key, calendar: calendar)
-        }.min()
-        let earliestExtra = extraGramsByDay.compactMap { key, grams -> Date? in
-            guard grams > 0 else { return nil }
-            return ProteinDayKey.date(from: key, calendar: calendar)
-        }.min()
-        let earliestStored = [earliestLocal, earliestExtra].compactMap { $0 }.min()
-
-        var startDate = min(defaultStart, normalizedSelected)
-        if let earliestStored {
-            let paddedEarliest = calendar.date(byAdding: .day, value: -6, to: earliestStored) ?? earliestStored
-            startDate = min(startDate, paddedEarliest)
-        }
-        let paddedSelected = calendar.date(byAdding: .day, value: -6, to: normalizedSelected) ?? normalizedSelected
-        startDate = min(startDate, paddedSelected)
-
-        var summaries: [DailyProteinSummary] = []
-        var cursor = startDate
-        while cursor <= normalizedToday {
-            let key = ProteinDayKey.key(for: cursor, calendar: calendar)
+        let normalizedSelected = ProteinDayKey.normalize(selectedDate, calendar: calendar)
+        return (-6...0).compactMap { offset in
+            guard let day = calendar.date(byAdding: .day, value: offset, to: normalizedSelected) else {
+                return nil
+            }
+            let normalizedDay = ProteinDayKey.normalize(day, calendar: calendar)
+            let key = ProteinDayKey.key(for: normalizedDay, calendar: calendar)
             let dayEntries = entriesByDay[key] ?? []
             let localTotal = dayEntries.reduce(0) { $0 + $1.grams }
             let extraTotal = max(0, extraGramsByDay[key] ?? 0)
-            summaries.append(
-                DailyProteinSummary(
-                    dayKey: key,
-                    date: cursor,
-                    totalGrams: localTotal + extraTotal,
-                    entryCount: dayEntries.count
-                )
+            return DailyProteinSummary(
+                dayKey: key,
+                date: normalizedDay,
+                totalGrams: localTotal + extraTotal,
+                entryCount: dayEntries.count
             )
-            guard let nextDay = calendar.date(byAdding: .day, value: 1, to: cursor), nextDay > cursor else {
-                break
-            }
-            cursor = ProteinDayKey.normalize(nextDay, calendar: calendar)
         }
-        return summaries
-    }
-
-    /// Returns the leading day key for the 7-day window ending on `today`.
-    static func defaultScrollPositionKey(
-        endingOn today: Date,
-        in chartDays: [DailyProteinSummary],
-        visibleCount: Int = 7,
-        calendar: Calendar = .current
-    ) -> String {
-        let normalizedToday = ProteinDayKey.normalize(today, calendar: calendar)
-        if let todayIndex = chartDays.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: normalizedToday) }) {
-            let leadingIndex = max(0, todayIndex - (visibleCount - 1))
-            return chartDays[leadingIndex].dayKey
-        }
-        let fallbackStart = calendar.date(byAdding: .day, value: -(visibleCount - 1), to: normalizedToday) ?? normalizedToday
-        return ProteinDayKey.key(for: fallbackStart, calendar: calendar)
-    }
-
-    /// Adjusts the leading visible chart day key only when `targetDate` falls outside the current visible window.
-    static func adjustedScrollPositionKey(
-        currentLeadingKey: String,
-        toReveal targetDate: Date,
-        in chartDays: [DailyProteinSummary],
-        visibleCount: Int = 7,
-        calendar: Calendar = .current
-    ) -> String {
-        guard !chartDays.isEmpty else { return currentLeadingKey }
-        let normalizedTarget = ProteinDayKey.normalize(targetDate, calendar: calendar)
-        guard let targetIndex = chartDays.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: normalizedTarget) }) else {
-            return currentLeadingKey
-        }
-        guard let leadingIndex = chartDays.firstIndex(where: { $0.dayKey == currentLeadingKey }) else {
-            let newLeading = max(0, targetIndex - (visibleCount - 1))
-            return chartDays[newLeading].dayKey
-        }
-        let trailingIndex = min(chartDays.count - 1, leadingIndex + (visibleCount - 1))
-        if targetIndex < leadingIndex {
-            return chartDays[targetIndex].dayKey
-        }
-        if targetIndex > trailingIndex {
-            let newLeading = max(0, targetIndex - (visibleCount - 1))
-            return chartDays[newLeading].dayKey
-        }
-        return currentLeadingKey
     }
 }
