@@ -6,8 +6,31 @@
 //
 
 import Foundation
+import SwiftData
 import Testing
 @testable import ProteinTracker
+
+private final class MockUbiquitousKeyValueStore: UbiquitousKeyValueStoring {
+    var storage: [String: Any] = [:]
+    var synchronizeCallCount = 0
+
+    func object(forKey aKey: String) -> Any? {
+        storage[aKey]
+    }
+
+    func set(_ anObject: Any?, forKey aKey: String) {
+        if let anObject {
+            storage[aKey] = anObject
+        } else {
+            storage.removeValue(forKey: aKey)
+        }
+    }
+
+    func synchronize() -> Bool {
+        synchronizeCallCount += 1
+        return true
+    }
+}
 
 @MainActor
 struct ProteinTrackerTests {
@@ -320,5 +343,118 @@ struct ProteinTrackerTests {
         } catch {
             Issue.record("Unexpected error: \(error)")
         }
+    }
+
+    @Test func swiftDataMigrationPreservesLocalBackupAndDeduplicates() throws {
+        let suiteName = "ProteinTrackerTests.migration.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dec16 = makeDate(year: 2026, month: 12, day: 16, hour: 13)
+        let dec17 = makeDate(year: 2026, month: 12, day: 17, hour: 9)
+        let existingID = UUID()
+        let newID = UUID()
+
+        let localEntries: [String: [ProteinEntry]] = [
+            "2026-12-16": [ProteinEntry(id: existingID, name: "Chicken", grams: 35, timestamp: dec16)],
+            "2026-12-17": [ProteinEntry(id: newID, name: "Shake", grams: 30, timestamp: dec17)]
+        ]
+        let originalJSON = ProteinLogCodec.encodeByDay(localEntries)
+        defaults.set(originalJSON, forKey: ProteinSwiftDataMapper.entriesByDayStorageKey)
+
+        let container = ProteinModelContainerFactory.makeContainer(inMemory: true)
+        let context = container.mainContext
+
+        // Simulate CloudKit already having synced `existingID` before migration runs.
+        context.insert(
+            StoredProteinEntry(
+                id: existingID,
+                name: "Chicken",
+                grams: 35,
+                timestamp: dec16,
+                dayKey: "2026-12-16"
+            )
+        )
+        try context.save()
+
+        ProteinSwiftDataMapper.migrateLocalDefaultsIfNeeded(
+            in: context,
+            userDefaults: defaults,
+            calendar: testCalendar
+        )
+        // Re-running must be a no-op.
+        ProteinSwiftDataMapper.migrateLocalDefaultsIfNeeded(
+            in: context,
+            userDefaults: defaults,
+            calendar: testCalendar
+        )
+
+        let fetched = try context.fetch(FetchDescriptor<StoredProteinEntry>())
+        #expect(fetched.count == 2)
+        #expect(Set(fetched.map(\.id)) == [existingID, newID])
+        // Original UserDefaults backup is preserved untouched.
+        #expect(defaults.string(forKey: ProteinSwiftDataMapper.entriesByDayStorageKey) == originalJSON)
+
+        let mapped = ProteinSwiftDataMapper.entriesByDay(from: fetched, calendar: testCalendar)
+        #expect(mapped["2026-12-16"]?.first?.grams == 35)
+        #expect(mapped["2026-12-17"]?.first?.grams == 30)
+    }
+
+    @Test func swiftDataMapperDeduplicatesAndSortsEntriesByDay() {
+        let id1 = UUID()
+        let id2 = UUID()
+        let morning = makeDate(year: 2026, month: 12, day: 18, hour: 8)
+        let afternoon = makeDate(year: 2026, month: 12, day: 18, hour: 14)
+
+        let records = [
+            StoredProteinEntry(id: id1, name: "Eggs", grams: 12, timestamp: morning, dayKey: "2026-12-18"),
+            StoredProteinEntry(id: id1, name: "Eggs", grams: 12, timestamp: morning, dayKey: "2026-12-18"),
+            StoredProteinEntry(id: id2, name: "Shake", grams: 30, timestamp: afternoon, dayKey: "2026-12-18"),
+            StoredProteinEntry(id: UUID(), name: "Zero", grams: 0, timestamp: afternoon, dayKey: "2026-12-18")
+        ]
+
+        let mapped = ProteinSwiftDataMapper.entriesByDay(from: records, calendar: testCalendar)
+        #expect(mapped["2026-12-18"]?.map(\.id) == [id2, id1])
+    }
+
+    @Test func cloudGoalStoreMigratesLocalGoalAndSyncsExternalUpdates() async {
+        let suiteName = "ProteinTrackerTests.goal.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(185, forKey: CloudGoalStore.goalKey)
+        let mockKVS = MockUbiquitousKeyValueStore()
+        let center = NotificationCenter()
+
+        let store = CloudGoalStore(
+            userDefaults: defaults,
+            keyValueStore: mockKVS,
+            notificationCenter: center
+        )
+        #expect(store.dailyGoal == 185)
+        #expect(mockKVS.object(forKey: CloudGoalStore.goalKey) as? Int == 185)
+
+        // Updating locally writes to both UserDefaults and iCloud KVS, clamping to valid range.
+        store.updateGoal(600)
+        #expect(store.dailyGoal == 500)
+        #expect(defaults.integer(forKey: CloudGoalStore.goalKey) == 500)
+        #expect(mockKVS.object(forKey: CloudGoalStore.goalKey) as? Int == 500)
+
+        // External iCloud KVS change updates both in-memory state and UserDefaults.
+        mockKVS.set(165, forKey: CloudGoalStore.goalKey)
+        center.post(
+            name: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: mockKVS,
+            userInfo: [
+                NSUbiquitousKeyValueStoreChangeReasonKey: NSUbiquitousKeyValueStoreServerChange,
+                NSUbiquitousKeyValueStoreChangedKeysKey: [CloudGoalStore.goalKey]
+            ]
+        )
+
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(20))
+
+        #expect(store.dailyGoal == 165)
+        #expect(defaults.integer(forKey: CloudGoalStore.goalKey) == 165)
     }
 }

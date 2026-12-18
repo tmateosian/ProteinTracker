@@ -5,6 +5,7 @@
 //  Created by Tim Mateosian on 12/8/26.
 //
 
+import SwiftData
 import SwiftUI
 #if canImport(FirebaseAppCheck)
 import FirebaseAppCheck
@@ -15,14 +16,20 @@ import FirebaseCore
 
 @main
 struct ProteinTrackerApp: App {
+    private let modelContainer: ModelContainer
+
     init() {
         Self.configureFirebaseIfAvailable()
+        let container = ProteinModelContainerFactory.makeContainer()
+        ProteinSwiftDataMapper.migrateLocalDefaultsIfNeeded(in: container.mainContext)
+        self.modelContainer = container
     }
 
     var body: some Scene {
         WindowGroup {
             ContentView()
         }
+        .modelContainer(modelContainer)
     }
 
     private static func configureFirebaseIfAvailable() {

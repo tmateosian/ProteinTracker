@@ -6,6 +6,7 @@
 //
 
 import Charts
+import SwiftData
 import SwiftUI
 
 struct ContentView: View {
@@ -21,10 +22,13 @@ struct ContentView: View {
     ]
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.modelContext) private var modelContext
 
-    @AppStorage("dailyProteinGoal") private var dailyGoal: Int = 150
-    @AppStorage("proteinEntriesByDayJSON") private var entriesByDayJSON: String = ""
-    @AppStorage("todayProteinEntriesJSON") private var legacyEntriesJSON: String = "[]"
+    @Query(sort: \StoredProteinEntry.timestamp, order: .reverse)
+    private var storedEntries: [StoredProteinEntry]
+
+    @State private var goalStore = CloudGoalStore()
+
     @AppStorage("appleHealthSyncEnabled") private var appleHealthSyncEnabled: Bool = false
     @AppStorage("quickAddPresetsJSON") private var quickPresetsJSON: String = ""
 
@@ -56,11 +60,19 @@ struct ContentView: View {
         _selectedDate = State(initialValue: initialToday)
     }
 
+    private var dailyGoal: Int {
+        goalStore.dailyGoal
+    }
+
+    private var dailyGoalBinding: Binding<Int> {
+        Binding(
+            get: { goalStore.dailyGoal },
+            set: { goalStore.updateGoal($0) }
+        )
+    }
+
     private var entriesByDay: [String: [ProteinEntry]] {
-        if entriesByDayJSON.isEmpty {
-            return ProteinLogCodec.migrateLegacyEntries(from: legacyEntriesJSON, calendar: calendar)
-        }
-        return ProteinLogCodec.decodeByDay(from: entriesByDayJSON)
+        ProteinSwiftDataMapper.entriesByDay(from: storedEntries, calendar: calendar)
     }
 
     private var isSelectedDateToday: Bool {
@@ -111,12 +123,14 @@ struct ContentView: View {
             .padding()
         }
         .onAppear {
-            migrateLegacyStorageIfNeeded()
+            ProteinSwiftDataMapper.migrateLocalDefaultsIfNeeded(in: modelContext, calendar: calendar)
+            goalStore.refreshFromCloud()
             refreshCurrentDayIfNeeded()
             refreshHealthSyncOnLifecycle()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
+                goalStore.refreshFromCloud()
                 refreshCurrentDayIfNeeded()
                 refreshHealthSyncOnLifecycle()
             }
@@ -267,7 +281,7 @@ struct ContentView: View {
                     .font(.title2.bold().monospacedDigit())
                     .contentTransition(.numericText())
                 Spacer()
-                Stepper("", value: $dailyGoal, in: 20...500, step: 5)
+                Stepper("", value: dailyGoalBinding, in: CloudGoalStore.validRange, step: 5)
                     .labelsHidden()
             }
 
@@ -275,7 +289,7 @@ struct ContentView: View {
                 ForEach([120, 150, 180, 200], id: \.self) { presetGoal in
                     Button("\(presetGoal)g") {
                         withAnimation(.snappy) {
-                            dailyGoal = presetGoal
+                            goalStore.updateGoal(presetGoal)
                         }
                     }
                     .font(.caption.weight(.semibold).monospacedDigit())
@@ -1023,15 +1037,6 @@ struct ContentView: View {
 
     // MARK: - Actions & Persistence
 
-    private func migrateLegacyStorageIfNeeded() {
-        guard entriesByDayJSON.isEmpty else { return }
-        let migrated = ProteinLogCodec.migrateLegacyEntries(from: legacyEntriesJSON, calendar: calendar)
-        entriesByDayJSON = ProteinLogCodec.encodeByDay(migrated)
-        if !migrated.isEmpty {
-            legacyEntriesJSON = "[]"
-        }
-    }
-
     private var trimmedFoodInput: String {
         foodInput.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -1100,8 +1105,18 @@ struct ContentView: View {
         guard grams > 0 else { return }
         let timestamp = ProteinDayKey.entryTimestamp(for: selectedDate, calendar: calendar)
         let newEntry = ProteinEntry(name: name, grams: grams, timestamp: timestamp)
-        let updated = ProteinLogCodec.adding(newEntry, on: selectedDate, to: entriesByDay, calendar: calendar)
-        saveEntriesByDay(updated)
+        let dayKey = ProteinDayKey.key(for: timestamp, calendar: calendar)
+        let record = StoredProteinEntry(
+            id: newEntry.id,
+            name: newEntry.name,
+            grams: newEntry.grams,
+            timestamp: newEntry.timestamp,
+            dayKey: dayKey
+        )
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            modelContext.insert(record)
+            try? modelContext.save()
+        }
 
         if appleHealthSyncEnabled {
             Task {
@@ -1111,8 +1126,13 @@ struct ContentView: View {
     }
 
     private func updateEntry(_ entry: ProteinEntry) {
-        let updated = ProteinLogCodec.updating(entry, on: selectedDate, in: entriesByDay, calendar: calendar)
-        saveEntriesByDay(updated)
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            for record in storedEntries where record.id == entry.id {
+                record.name = entry.name
+                record.grams = entry.grams
+            }
+            try? modelContext.save()
+        }
 
         if appleHealthSyncEnabled {
             Task {
@@ -1122,8 +1142,12 @@ struct ContentView: View {
     }
 
     private func deleteEntry(_ entry: ProteinEntry) {
-        let updated = ProteinLogCodec.deleting(entryID: entry.id, on: selectedDate, from: entriesByDay, calendar: calendar)
-        saveEntriesByDay(updated)
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            for record in storedEntries where record.id == entry.id {
+                modelContext.delete(record)
+            }
+            try? modelContext.save()
+        }
 
         if appleHealthSyncEnabled {
             let entryID = entry.id
@@ -1134,8 +1158,13 @@ struct ContentView: View {
     }
 
     private func resetSelectedDay() {
-        let updated = ProteinLogCodec.clearingDay(selectedDate, in: entriesByDay, calendar: calendar)
-        saveEntriesByDay(updated)
+        let targetKey = ProteinDayKey.key(for: selectedDate, calendar: calendar)
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            for record in storedEntries where ProteinDayKey.key(for: record.timestamp, calendar: calendar) == targetKey {
+                modelContext.delete(record)
+            }
+            try? modelContext.save()
+        }
 
         if appleHealthSyncEnabled {
             let targetDate = selectedDate
@@ -1231,15 +1260,6 @@ struct ContentView: View {
             }
         }
     }
-
-    private func saveEntriesByDay(_ updated: [String: [ProteinEntry]]) {
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-            entriesByDayJSON = ProteinLogCodec.encodeByDay(updated)
-            if !legacyEntriesJSON.isEmpty && legacyEntriesJSON != "[]" {
-                legacyEntriesJSON = "[]"
-            }
-        }
-    }
 }
 
 private struct EditProteinEntrySheet: View {
@@ -1311,4 +1331,5 @@ private struct EditProteinEntrySheet: View {
 
 #Preview {
     ContentView()
+        .modelContainer(ProteinModelContainerFactory.makeContainer(inMemory: true))
 }
