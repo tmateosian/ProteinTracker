@@ -14,25 +14,8 @@ import FirebaseAppCheck
 import FirebaseCore
 #endif
 
-@main
-struct ProteinTrackerApp: App {
-    private let modelContainer: ModelContainer
-
-    init() {
-        Self.configureFirebaseIfAvailable()
-        let container = ProteinModelContainerFactory.makeContainer()
-        ProteinSwiftDataMapper.migrateLocalDefaultsIfNeeded(in: container.mainContext)
-        self.modelContainer = container
-    }
-
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-        }
-        .modelContainer(modelContainer)
-    }
-
-    private static func configureFirebaseIfAvailable() {
+enum FirebaseBootstrap {
+    static func configureIfNeeded() {
         #if canImport(FirebaseCore)
         guard Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil,
               FirebaseApp.app() == nil else {
@@ -53,5 +36,24 @@ struct ProteinTrackerApp: App {
 
         FirebaseApp.configure()
         #endif
+    }
+}
+
+@main
+struct ProteinTrackerApp: App {
+    private let modelContainer: ModelContainer
+
+    init() {
+        FirebaseBootstrap.configureIfNeeded()
+        let container = ProteinModelContainerFactory.makeContainer()
+        ProteinSwiftDataMapper.migrateLocalDefaultsIfNeeded(in: container.mainContext)
+        self.modelContainer = container
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+        .modelContainer(modelContainer)
     }
 }

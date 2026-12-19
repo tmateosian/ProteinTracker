@@ -77,11 +77,9 @@ struct ProteinEstimatorService: Sendable {
         }
 
         #if canImport(FirebaseAILogic) && canImport(FirebaseCore)
-        if FirebaseApp.app() == nil {
-            guard Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil else {
-                throw ProteinEstimatorError.firebaseNotConfigured
-            }
-            FirebaseApp.configure()
+        FirebaseBootstrap.configureIfNeeded()
+        guard FirebaseApp.app() != nil else {
+            throw ProteinEstimatorError.firebaseNotConfigured
         }
 
         let generationConfig = GenerationConfig(
