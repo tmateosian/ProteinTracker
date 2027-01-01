@@ -1,0 +1,18 @@
+# macOS / Finder
+.DS_Store
+*.swp
+*~.nib
+
+# Xcode user-specific & build artifacts
+xcuserdata/
+*.xcuserstate
+DerivedData/
+*.moved-aside
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Local secrets & Firebase config (keep .example templates tracked)
+Secrets.xcconfig
+ProteinTracker/GoogleService-Info.plist
